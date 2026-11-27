@@ -20,6 +20,8 @@ public partial class FlyoutWindow : Window
         InitializeComponent();
         _receiver = receiver;
         _settings = settings;
+        SignalPanel.IsVisibleChanged += (_, e) => receiver.SignalViewVisibilityChanged((bool)e.NewValue);
+        ModePanel.IsVisibleChanged += (_, e) => receiver.SignalViewVisibilityChanged((bool)e.NewValue);
         DataContext = receiver;
         ScenesList.ItemsSource = settings.Scenes;
         settings.Scenes.CollectionChanged += (_, _) => ApplyLayout();

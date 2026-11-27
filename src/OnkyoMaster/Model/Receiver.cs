@@ -33,7 +33,6 @@ public sealed class Receiver : ObservableObject, IDisposable
 
     private static readonly string[] DetailQueries =
     [
-        "IFAQSTN", "IFVQSTN",
         "ZPWQSTN", "ZVLQSTN", "ZMTQSTN", "SLZQSTN", "PW3QSTN", "VL3QSTN", "MT3QSTN", "SL3QSTN",
         "TFRQSTN", "CTLQSTN", "SWLQSTN", "DIMQSTN", "SLPQSTN", "LTNQSTN", "RASQSTN", "MOTQSTN", "HDOQSTN",
         "TUNQSTN", "PRSQSTN", "NSTQSTN", "NTIQSTN", "NATQSTN", "NALQSTN",
@@ -52,6 +51,8 @@ public sealed class Receiver : ObservableObject, IDisposable
     private readonly Dictionary<string, Action> _rejections;
     private readonly HttpClient _http;
     private readonly DispatcherTimer _signalTimer;
+    private readonly DispatcherTimer _signalPollTimer;
+    private int _visibleSignalViews;
     private readonly DispatcherTimer _artTimer;
     private readonly DispatcherTimer _resyncTimer;
     private readonly DispatcherTimer _stableTimer;
@@ -66,8 +67,8 @@ public sealed class Receiver : ObservableObject, IDisposable
     private long _connectedAt;
     private bool _powerFresh;
     private long _quietUntil;
-    private string _audioInfo = "";
-    private string _videoInfo = "";
+    private string _audioInfo = "—";
+    private string _videoInfo = "—";
     private string _signalMode = "";
     private int _tunerRaw;
     private int _preset;
@@ -135,7 +136,11 @@ public sealed class Receiver : ObservableObject, IDisposable
                 LateNight.Apply(code);
                 Raise(nameof(LateNightNote));
             },
-            ["HDO"] = HdmiOut.Apply,
+            ["HDO"] = code =>
+            {
+                HdmiOut.Apply(code);
+                RefreshSignalInfoSoon();
+            },
             ["MOT"] = MusicOptimizer.Apply,
             ["RAS"] = CinemaFilter.Apply,
             ["TFR"] = ApplyTone,
@@ -145,8 +150,6 @@ public sealed class Receiver : ObservableObject, IDisposable
             {
                 if (int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out var level)) Vocal.ApplyFromDevice(level);
             },
-            ["IFA"] = ApplyAudioInfo,
-            ["IFV"] = ApplyVideoInfo,
             ["TUN"] = arg =>
             {
                 if (int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out var raw)) _tunerRaw = raw;
@@ -193,11 +196,9 @@ public sealed class Receiver : ObservableObject, IDisposable
             ["VOC"] = Vocal.Revert,
         };
 
-        _signalTimer = OneShot(1000, () =>
-        {
-            Query("IFAQSTN");
-            Query("IFVQSTN");
-        });
+        _signalTimer = OneShot(1000, QuerySignalInfo);
+        _signalPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _signalPollTimer.Tick += (_, _) => QuerySignalInfo();
         _artTimer = OneShot(700, FetchArt);
         _resyncTimer = OneShot(2500, () => StartSync(includeInfo: false));
         _stableTimer = OneShot(StableSessionMs, () =>
@@ -291,7 +292,7 @@ public sealed class Receiver : ObservableObject, IDisposable
     {
         get
         {
-            if (!Main.Power) return "—";
+            if (!CanReadSignal || !Main.Power) return "—";
             if (_signalMode.Length > 0) return _signalMode;
             return ListeningMode.Value is { } code ? ListeningModes.NameOf(code) : "—";
         }
@@ -338,6 +339,8 @@ public sealed class Receiver : ObservableObject, IDisposable
     public void Connect()
     {
         IsConnected = false;
+        _powerFresh = false;
+        ResetSignalInfo();
         if (!IPAddress.TryParse(_settings.ReceiverAddress, out var address))
         {
             _client.Stop();
@@ -447,6 +450,11 @@ public sealed class Receiver : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _signalPollTimer.Stop();
+        _signalTimer.Stop();
+        _resyncTimer.Stop();
+        _stableTimer.Stop();
+        _artTimer.Stop();
         _client.Dispose();
         _http.Dispose();
     }
@@ -457,6 +465,7 @@ public sealed class Receiver : ObservableObject, IDisposable
     {
         IsConnected = connected;
         _powerFresh = false;
+        ResetSignalInfo();
         if (connected)
         {
             _failures = 0;
@@ -548,6 +557,14 @@ public sealed class Receiver : ObservableObject, IDisposable
             ApplyInfo(arg, cache: true);
             return;
         }
+        if (command is "IFA" or "IFV")
+        {
+            if (!CanReadSignal) return;
+            if (command == "IFA") ApplyAudioInfo(arg == "N/A" ? "" : arg);
+            else if (arg == "N/A") VideoInfo = "—";
+            else ApplyVideoInfo(arg);
+            return;
+        }
         if (arg == "N/A")
         {
             if (_rejections.TryGetValue(command, out var revert)) revert();
@@ -557,18 +574,33 @@ public sealed class Receiver : ObservableObject, IDisposable
         var wasOn = Main.DevicePower;
         if (Main.Handle(command, arg))
         {
-            if (command == "PWR") _powerFresh = true;
-            if (command == "PWR" && !wasOn && Main.DevicePower && Environment.TickCount64 > _quietUntil)
-            {
-                // Just switched on: most values were unavailable in standby.
-                _resyncTimer.Stop();
-                _resyncTimer.Start();
-            }
+            if (command == "PWR") OnPowerReported(wasOn);
             if (command == "SLI") RefreshSignalInfoSoon();
             return;
         }
         if (Zone2.Handle(command, arg) || Zone3.Handle(command, arg)) return;
         if (_handlers.TryGetValue(command, out var handler)) handler(arg);
+    }
+
+    private void OnPowerReported(bool wasOn)
+    {
+        var firstReport = !_powerFresh;
+        _powerFresh = true;
+        if (!Main.DevicePower)
+        {
+            ResetSignalInfo();
+            return;
+        }
+        if (wasOn && !firstReport) return;
+        RefreshSignalInfoSoon();
+        UpdateSignalPolling();
+        Raise(nameof(ListeningModeName));
+        if (!wasOn && Environment.TickCount64 > _quietUntil)
+        {
+            // Just switched on: most values were unavailable in standby.
+            _resyncTimer.Stop();
+            _resyncTimer.Start();
+        }
     }
 
     private void LoadCachedInfo()
@@ -671,7 +703,8 @@ public sealed class Receiver : ObservableObject, IDisposable
 
         var input = Join(Field(0), Field(1), Field(2), Field(3));
         var output = Join(Field(4), Field(5));
-        AudioInfo = input.Length > 0 && output.Length > 0 ? $"{input}  →  {output}" : input + output;
+        AudioInfo = input.Length == 0 && output.Length == 0 ? "—" :
+            input.Length > 0 && output.Length > 0 ? $"{input}  →  {output}" : input + output;
         _signalMode = Field(4);
         Raise(nameof(ListeningModeName));
     }
@@ -767,10 +800,38 @@ public sealed class Receiver : ObservableObject, IDisposable
         }
     }
 
-    private void RefreshSignalInfoSoon()
+    private bool CanReadSignal => IsConnected && _powerFresh && Main.DevicePower;
+
+    // Both windows share one poll while showing signal information. A source can switch formats
+    // without the receiver sending an input or listening-mode notification.
+    internal void SignalViewVisibilityChanged(bool visible)
+    {
+        _visibleSignalViews += visible ? 1 : -1;
+        if (visible && _visibleSignalViews == 1) QuerySignalInfo();
+        UpdateSignalPolling();
+    }
+
+    private void UpdateSignalPolling() => _signalPollTimer.IsEnabled = _visibleSignalViews > 0 && CanReadSignal;
+
+    private void QuerySignalInfo()
+    {
+        if (!CanReadSignal) return;
+        Query("IFAQSTN");
+        Query("IFVQSTN");
+    }
+
+    private void ResetSignalInfo()
     {
         _signalTimer.Stop();
-        _signalTimer.Start();
+        _signalPollTimer.Stop();
+        AudioInfo = VideoInfo = "—";
+        _signalMode = "";
+        Raise(nameof(ListeningModeName));
+    }
+
+    private void RefreshSignalInfoSoon()
+    {
+        if (CanReadSignal) _signalTimer.Start();
     }
 
     private void RaiseVolumeFeedback()

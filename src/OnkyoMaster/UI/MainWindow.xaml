@@ -98,7 +98,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Style="{StaticResource Card}" IsEnabled="{Binding Main.Power}">
+                        <Border x:Name="SignalCard" Style="{StaticResource Card}" IsEnabled="{Binding Main.Power}">
                             <StackPanel>
                                 <TextBlock Style="{StaticResource CardTitle}" Text="Сигнал" />
                                 <Grid>

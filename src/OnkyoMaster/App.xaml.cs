@@ -106,7 +106,7 @@ public partial class App : Application
         ApplySettings();
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        SystemEvents.SessionEnding += OnSessionEnding;
+        SessionEnding += OnWindowsSessionEnding;
         _ = CommandPipe.ListenAsync(command => Dispatcher.BeginInvoke(() => Execute(command)), _lifetime.Token);
 
         StartConnection();
@@ -118,7 +118,7 @@ public partial class App : Application
     {
         _lifetime.Cancel();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-        SystemEvents.SessionEnding -= OnSessionEnding;
+        SessionEnding -= OnWindowsSessionEnding;
         _tray?.Dispose();
         _volumeCommands?.Dispose();
         _hotkeys?.Dispose();
@@ -323,12 +323,17 @@ public partial class App : Application
         });
     }
 
-    private void OnSessionEnding(object sender, SessionEndingEventArgs e) => Dispatcher.Invoke(StandbyWithPc);
+    private void OnWindowsSessionEnding(object sender, SessionEndingCancelEventArgs e)
+    {
+        if (!e.Cancel && e.ReasonSessionEnding == ReasonSessionEnding.Shutdown)
+            StandbyWithPc(checkShutdownType: true);
+    }
 
-    private void StandbyWithPc()
+    private void StandbyWithPc(bool checkShutdownType = false)
     {
         if (!Settings.StandbyWithPc || !Receiver.IsReady || !Receiver.Main.DevicePower) return;
         if (Settings.PcInputId.Length > 0 && Receiver.Main.InputId != Settings.PcInputId) return;
+        if (checkShutdownType && !WindowsShutdown.IsPowerOffRequested()) return;
         Receiver.StandbyNow();
     }
 

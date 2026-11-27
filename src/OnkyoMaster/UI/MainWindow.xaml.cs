@@ -31,6 +31,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         _receiver = receiver;
         _settings = settings;
+        SignalCard.IsVisibleChanged += (_, e) => receiver.SignalViewVisibilityChanged((bool)e.NewValue);
         DataContext = receiver;
         if (rememberSize) RememberSize();
         ScenesList.ItemsSource = settings.Scenes;
